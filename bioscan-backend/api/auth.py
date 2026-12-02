@@ -7,7 +7,8 @@ from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel, EmailStr
 from typing import Optional
 from passlib.context import CryptContext
-from .database import users_collection
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from .database import get_users_collection, reset_db_connection
 
 router = APIRouter()
 
@@ -43,6 +44,26 @@ class UserProfileUpdate(BaseModel):
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login")
 
+def _require_users_collection():
+    """Return the MongoDB users collection or raise an actionable HTTP error."""
+    users_col = get_users_collection()
+    if users_col is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable. Verify MONGO_URI in .env and ensure MongoDB Atlas is active.",
+        )
+    return users_col
+
+
+def _handle_mongo_error(exc: PyMongoError):
+    """Reset cached DB connection on transient/network errors and raise HTTP 503."""
+    reset_db_connection()
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"Database connection error: {exc}",
+    )
+
+
 def get_current_user(token: str = Depends(oauth2_scheme)):
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -56,11 +77,17 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
             raise credentials_exception
     except jwt.PyJWTError:
         raise credentials_exception
-        
-    if users_collection is None:
+
+    users_col = get_users_collection()
+    if users_col is None:
         raise credentials_exception
-        
-    user = users_collection.find_one({"email": email})
+
+    try:
+        user = users_col.find_one({"email": email})
+    except PyMongoError:
+        reset_db_connection()
+        raise credentials_exception
+
     if user is None:
         raise credentials_exception
     return user
@@ -73,8 +100,11 @@ async def get_optional_user(request: Request):
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         email: str = payload.get("sub")
-        if email and users_collection is not None:
-            return users_collection.find_one({"email": email})
+        users_col = get_users_collection()
+        if email and users_col is not None:
+            return users_col.find_one({"email": email})
+    except PyMongoError:
+        reset_db_connection()
     except Exception:
         pass
     return None
@@ -97,14 +127,16 @@ def create_access_token(data: dict):
 
 @router.post("/register", response_model=Token)
 def register_user(user: UserCreate):
-    if users_collection is None:
-        raise HTTPException(status_code=500, detail="Database not configured.")
-    
-    # Check if user already exists
-    existing_user = users_collection.find_one({"email": user.email})
+    users_col = _require_users_collection()
+
+    try:
+        existing_user = users_col.find_one({"email": user.email})
+    except PyMongoError as e:
+        _handle_mongo_error(e)
+
     if existing_user:
         raise HTTPException(status_code=400, detail="Email already registered")
-    
+
     # Hash password and save
     hashed_password = get_password_hash(user.password)
     user_dict = {
@@ -113,69 +145,78 @@ def register_user(user: UserCreate):
         "password": hashed_password,
         "created_at": datetime.utcnow()
     }
-    
+
     try:
-        users_collection.insert_one(user_dict)
+        users_col.insert_one(user_dict)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    except PyMongoError as e:
+        _handle_mongo_error(e)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to create user: {e}")
-    
+
     # Generate token
     access_token = create_access_token(data={"sub": user.email})
     return {"access_token": access_token, "token_type": "bearer", "name": user.name}
 
 @router.post("/login", response_model=Token)
 def login_user(user: UserLogin):
-    if users_collection is None:
-        raise HTTPException(status_code=500, detail="Database not configured.")
-        
-    db_user = users_collection.find_one({"email": user.email})
+    users_col = _require_users_collection()
+
+    try:
+        db_user = users_col.find_one({"email": user.email})
+    except PyMongoError as e:
+        _handle_mongo_error(e)
+
     if not db_user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-        
+
     if not verify_password(user.password, db_user["password"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-        
+
     access_token = create_access_token(data={"sub": user.email})
     return {"access_token": access_token, "token_type": "bearer", "name": db_user.get("name", "User")}
 
 @router.post("/google", response_model=Token)
 def google_auth(data: GoogleLogin):
-    if users_collection is None:
-        raise HTTPException(status_code=500, detail="Database not configured.")
-        
+    users_col = _require_users_collection()
+
     response = requests.get(
         "https://www.googleapis.com/oauth2/v3/userinfo",
         headers={"Authorization": f"Bearer {data.access_token}"}
     )
     if not response.ok:
         raise HTTPException(status_code=400, detail="Invalid Google token")
-        
+
     user_info = response.json()
     email = user_info.get("email")
     name = user_info.get("name")
-    
+
     if not email:
         raise HTTPException(status_code=400, detail="Google account has no email")
-        
-    db_user = users_collection.find_one({"email": email})
-    if not db_user:
-        user_dict = {
-            "name": name,
-            "email": email,
-            "password": "", # No password for google-auth users
-            "created_at": datetime.utcnow()
-        }
-        users_collection.insert_one(user_dict)
-        db_user = user_dict
-        
+
+    try:
+        db_user = users_col.find_one({"email": email})
+        if not db_user:
+            user_dict = {
+                "name": name,
+                "email": email,
+                "password": "", # No password for google-auth users
+                "created_at": datetime.utcnow()
+            }
+            users_col.insert_one(user_dict)
+            db_user = user_dict
+    except PyMongoError as e:
+        _handle_mongo_error(e)
+
     access_token = create_access_token(data={"sub": email})
     return {"access_token": access_token, "token_type": "bearer", "name": db_user.get("name", "User")}
 
@@ -191,39 +232,43 @@ def get_profile(current_user: dict = Depends(get_current_user)):
 
 @router.put("/profile")
 def update_profile(profile_data: UserProfileUpdate, current_user: dict = Depends(get_current_user)):
-    if users_collection is None:
-        raise HTTPException(status_code=500, detail="Database not configured")
-        
+    users_col = _require_users_collection()
+
     update_fields = {"name": profile_data.name}
     if profile_data.occupation is not None:
         update_fields["occupation"] = profile_data.occupation
 
-    users_collection.update_one(
-        {"email": current_user["email"]},
-        {"$set": update_fields}
-    )
+    try:
+        users_col.update_one(
+            {"email": current_user["email"]},
+            {"$set": update_fields}
+        )
+    except PyMongoError as e:
+        _handle_mongo_error(e)
     return {"success": True, "name": profile_data.name, "occupation": profile_data.occupation}
 
 import base64
 
 @router.post("/avatar")
 async def upload_avatar(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
-    if users_collection is None:
-        raise HTTPException(status_code=500, detail="Database not configured")
-        
+    users_col = _require_users_collection()
+
     content = await file.read()
-    
+
     # Limit file size to ~5MB to avoid blowing up the MongoDB document size
     if len(content) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Image file is too large. Maximum size is 5MB.")
-        
+
     base64_encoded = base64.b64encode(content).decode("utf-8")
     mime_type = file.content_type or "image/jpeg"
     avatar_data_url = f"data:{mime_type};base64,{base64_encoded}"
-    
-    users_collection.update_one(
-        {"email": current_user["email"]},
-        {"$set": {"avatar_url": avatar_data_url}}
-    )
-    
+
+    try:
+        users_col.update_one(
+            {"email": current_user["email"]},
+            {"$set": {"avatar_url": avatar_data_url}}
+        )
+    except PyMongoError as e:
+        _handle_mongo_error(e)
+
     return {"success": True, "avatar_url": avatar_data_url}

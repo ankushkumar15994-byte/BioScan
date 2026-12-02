@@ -1,6 +1,9 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
-load_dotenv()
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(_BACKEND_DIR / ".env")
 import json
 import numpy as np
 from io import BytesIO
@@ -17,9 +20,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import os
 from datetime import datetime
+from pymongo.errors import PyMongoError
 from api import auth, community
 from api.auth import get_optional_user, get_current_user
-from api.database import scans_collection
+from api.database import get_scans_collection, reset_db_connection
 
 app = FastAPI(title="Bioscan AI Backend")
 
@@ -32,8 +36,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 # Mount avatars directory
-os.makedirs("avatars", exist_ok=True)
-app.mount("/avatars", StaticFiles(directory="avatars"), name="avatars")
+AVATARS_DIR = _BACKEND_DIR / "avatars"
+os.makedirs(AVATARS_DIR, exist_ok=True)
+app.mount("/avatars", StaticFiles(directory=str(AVATARS_DIR)), name="avatars")
 
 # Include Routers
 app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
@@ -128,8 +133,8 @@ PATHOGENS = [
 ]
 
 # --- Model Loading ---
-MODEL_PATH = "api/plant_disease_model.h5"
-CLASSES_PATH = "api/class_indices.json"
+MODEL_PATH = str(_BACKEND_DIR / "api" / "plant_disease_model.h5")
+CLASSES_PATH = str(_BACKEND_DIR / "api" / "class_indices.json")
 model = None
 class_names = None
 
@@ -171,14 +176,19 @@ async def get_pathogens():
 @app.get("/api/scans/history")
 async def get_scan_history(current_user: dict = Depends(get_current_user)):
     """Returns the scan history of the authenticated user."""
-    if scans_collection is None:
+    scans_col = get_scans_collection()
+    if scans_col is None:
         return {"scans": []}
-    
-    scans = list(scans_collection.find(
-        {"user_email": current_user["email"]},
-        {"_id": 0}
-    ).sort("created_at", -1))
-    
+
+    try:
+        scans = list(scans_col.find(
+            {"user_email": current_user["email"]},
+            {"_id": 0}
+        ).sort("created_at", -1))
+    except PyMongoError:
+        reset_db_connection()
+        return {"scans": []}
+
     return {"scans": scans}
 
 @app.get("/api/dataset-info")
@@ -245,8 +255,9 @@ async def scan_plant(file: UploadFile = File(...), user: dict = Depends(get_opti
                 "mode": "mock",
             }
             
-            if user and scans_collection is not None:
-                scans_collection.insert_one({
+            scans_col = get_scans_collection() if user else None
+            if user and scans_col is not None:
+                scans_col.insert_one({
                     "user_email": user["email"],
                     "disease_name": condition,
                     "crop_name": crop,
@@ -294,8 +305,9 @@ async def scan_plant(file: UploadFile = File(...), user: dict = Depends(get_opti
                 "mode": "real",
             }
             
-            if user and scans_collection is not None:
-                scans_collection.insert_one({
+            scans_col = get_scans_collection() if user else None
+            if user and scans_col is not None:
+                scans_col.insert_one({
                     "user_email": user["email"],
                     "disease_name": condition,
                     "crop_name": crop,
@@ -372,8 +384,9 @@ async def gemini_diagnosis(file: UploadFile = File(...), user: dict = Depends(ge
             "mode": "gemini"
         }
         
-        if user and scans_collection is not None:
-            scans_collection.insert_one({
+        scans_col = get_scans_collection() if user else None
+        if user and scans_col is not None:
+            scans_col.insert_one({
                 "user_email": user["email"],
                 "disease_name": result_json.get("disease_name", "Unknown"),
                 "crop_name": result_json.get("crop_name", "Unknown"),
